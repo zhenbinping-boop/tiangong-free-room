@@ -2,16 +2,20 @@ name: Daily Tiangong Classroom Data Crawler & Deploy
 
 on:
   schedule:
-    # UTC 20:00 = 北京时间 04:00（每日清晨更新当天数据）
-    # 2026-09-16 从 22:00 UTC 提前 2 小时：实测 GitHub 定时任务会延迟 1.5–2 小时才真正跑起来，
-    # 名义 06:00 实际落库 07:42–08:02，于是每天 06:00–08:00 站点一直挂着「非实时」横幅。
-    # 提前到 04:00 是对冲这份延迟，目标把实际落库拉回 05:45–06:00。
-    - cron: '0 20 * * *'
+    # 避开整点的调度高峰。UTC 20:17 / 21:47 = 北京时间次日 04:17 / 05:47。
+    - cron: '17 20 * * *'
+    - cron: '47 21 * * *'
   workflow_dispatch:
+    inputs:
+      force_crawl:
+        description: '强制重新抓取，即使当天数据已发布'
+        type: boolean
+        default: false
 
 concurrency:
-  group: crawler-deploy-${{ github.ref }}
-  cancel-in-progress: true
+  # 即使从其他 ref 手动触发，下面检出的也是 main。
+  group: crawler-deploy-main
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -21,8 +25,7 @@ permissions:
 jobs:
   crawl-and-deploy:
     runs-on: ubuntu-latest
-    # 抓取本身只要 6 秒。留 3 小时是因为：04:00 若发现教务系统还没翻篇，
-    # 脚本会每 30 分钟复查一次、最多 4 次（见 fetch_rooms.ensure_server_day_rolled）。
+    # 若教务系统尚未翻篇，脚本每 30 分钟复查一次，最多 4 次。
     timeout-minutes: 180
 
     steps:
@@ -49,16 +52,45 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Check Today's Data Before Crawling
+        id: data-state
+        shell: bash
+        env:
+          FORCE_CRAWL: ${{ inputs.force_crawl }}
+        run: |
+          if [[ "$FORCE_CRAWL" == 'true' ]] || ! python crawler/verify_data.py; then
+            echo 'mode=crawl' >> "$GITHUB_OUTPUT"
+            echo '本轮需要抓取教务数据。'
+            exit 0
+          fi
+
+          # 当天产物已经在 main，确认 Pages 是否已经发布了同一份数据。
+          pages_data='https://zhenbinping-boop.github.io/tiangong-free-room/data/today.json'
+          deployed_copy="$RUNNER_TEMP/deployed-today.json"
+          if curl --fail --silent --show-error --location --compressed \
+              --connect-timeout 5 --max-time 12 --retry 2 --retry-max-time 25 \
+              --output "$deployed_copy" "${pages_data}?v=${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+              && cmp -s web/data/today.json "$deployed_copy"; then
+            echo 'mode=skip' >> "$GITHUB_OUTPUT"
+            echo '今天的数据已发布，本轮跳过抓取和部署。'
+          else
+            echo 'mode=deploy' >> "$GITHUB_OUTPUT"
+            echo 'main 中已有今天的有效数据，重新发布到 Pages。'
+          fi
+
       - name: Install Dependencies
+        if: steps.data-state.outputs.mode == 'crawl'
         run: |
           python -m pip install --upgrade pip
           if [ -f crawler/requirements.txt ]; then pip install -r crawler/requirements.txt; fi
 
       - name: Run Bitmask Unit Tests
+        if: steps.data-state.outputs.mode == 'crawl'
         run: |
           python crawler/test_bitmask.py
 
       - name: Run Real Crawler & Parser Script
+        if: steps.data-state.outputs.mode == 'crawl'
         env:
           TIANGONG_USERNAME: ${{ secrets.TIANGONG_USERNAME }}
           TIANGONG_PASSWORD: ${{ secrets.TIANGONG_PASSWORD }}
@@ -69,10 +101,12 @@ jobs:
       # 抓取脚本退出码 0 只说明它没崩，不说明产物可信。
       # 这一关在提交之前把"结构不对 / 日期不对 / 两份不一致 / source 不是 live"全部拦住。
       - name: Verify Crawled Data
+        if: steps.data-state.outputs.mode == 'crawl'
         run: |
           python crawler/verify_data.py
 
       - name: Commit and Push Updated Data
+        if: steps.data-state.outputs.mode == 'crawl'
         uses: stefanzweifel/git-auto-commit-action@v5
         with:
           commit_message: "chrono: auto-update today.json schedule data [skip ci]"
@@ -84,6 +118,7 @@ jobs:
           skip_checkout: true
 
       - name: Deploy to GitHub Pages (gh-pages branch)
+        if: steps.data-state.outputs.mode == 'crawl' || steps.data-state.outputs.mode == 'deploy'
         uses: peaceiris/actions-gh-pages@v4
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}

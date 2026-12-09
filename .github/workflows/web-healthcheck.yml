@@ -9,9 +9,8 @@ name: Live Site Health Check
 
 on:
   schedule:
-    # UTC 21:00 = 北京时间 05:00，比抓取（04:00）晚一小时，留出部署时间
-    # 2026-09-16 随抓取同步提前 2 小时：两个任务吃同一份 GitHub 延迟，必须一起提前才维持相对顺序。
-    - cron: '0 21 * * *'
+    # UTC 22:13 = 北京时间次日 06:13，给 05:47 的补跑留出部署时间。
+    - cron: '13 22 * * *'
   workflow_dispatch:
 
 permissions:
